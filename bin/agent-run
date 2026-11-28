@@ -1,0 +1,757 @@
+#!/usr/bin/env python3
+"""agent-run: 用统一的方式调用本机 Agent CLI（claude / codex / agy / grok），并把一次协作的成果放进同一个共享空间。
+
+只封装最常用的几步（派任务、追问、存结果、清理）。需要各家特有功能时，直接用原生命令。
+
+用法:
+  agent-run <agent> <目录> "任务" [选项]          派一个任务
+  agent-run <agent> <目录> -f 任务.md [选项]
+  agent-run --resume <记录目录或会话编号> "追加的话"   接着同一个会话追问
+  agent-run --list [项目]                        按项目列出协作空间（大小、时间、是否临时）
+  agent-run --clean [项目] [--yes]               列出可清理的空间；加 --yes 才真正删除
+  agent-run --check                              看本机装了哪几家 Agent CLI
+
+选项:
+  --space 名字或路径   加入一个协作空间；同一件事的多个 Agent 用同一个 --space，就能互相看到结果和留言
+  --project 项目名     归到哪个项目（默认取 <目录> 所在 git 仓库的名字，不在仓库里归到 _misc）
+  --topic 名字         新建空间时的主题名（默认取任务第一行前 20 个字）
+  --temp               标记为临时协作（测试、一次性问答），1 天后列为可清理
+  --write              追问时解除上一轮的 --readonly（只用于 --resume）
+  --readonly           在任务前加上「只读、不改文件」，并切到各家的只读模式（claude/agy 用 plan，codex 用 read-only 沙箱）
+  --no-footer          不在任务末尾附加协作空间说明
+  --model 模型         传给对应 CLI 的模型参数
+  --timeout 秒         超时（默认 3600）
+
+协作空间 ~/.agents/runs/<项目>/<日期>-<主题>/（按项目分组；有长期价值的结论由总控整理回项目自己的目录）：
+  space.json            空间信息（主题、是否临时、是否保留）
+  board.md              留言板：各 Agent 互相评论、提问、交接都追加在这里
+  <agent>-<n>/          每次派活一个子目录：task-N.md、result-N.md、raw-N.log、meta.json
+标准输出只打印记录目录、会话编号、状态和结果摘要，完整结果去 result-N.md 读。
+"""
+try:
+    import fcntl
+except ImportError:  # 原生 Windows 没有 fcntl
+    sys_exit_msg = "agent-run 只支持 macOS / Linux（Windows 请在 WSL 里用）"
+    raise SystemExit(sys_exit_msg)
+import json
+import os
+import re
+import selectors
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+
+RUNS = Path(os.environ.get("AGENT_RUNS_DIR", str(Path.home() / ".agents" / "runs"))).expanduser().resolve()
+AGENTS = ("claude", "codex", "agy", "grok")
+def find_claude():
+    """交互 shell 里 claude 可能是函数或别名，这里找真实可执行文件。"""
+    for c in (shutil.which("claude"), Path.home() / ".local" / "bin" / "claude",
+              Path.home() / ".claude" / "local" / "claude"):
+        if c and os.access(str(c), os.X_OK):
+            return str(c)
+    return "claude"
+
+
+CLAUDE_BIN = find_claude()
+BINS = {"claude": CLAUDE_BIN, "codex": "codex", "agy": "agy", "grok": "grok"}
+TEMP_MAX_AGE_DAYS = 1
+ANY_MAX_AGE_DAYS = 30
+BIG_SPACE_MB = 50
+TOTAL_WARN_MB = 500
+SUMMARY_CHARS = 1500
+READONLY_PREFIX = "【只读任务：只读取和分析，不要创建、修改或删除任何文件（包括留言板），不要提交代码。对别人结论的意见直接写在你的最终回答里。】\n\n"
+FOOTER = """
+
+---
+【协作空间】这次任务属于一个多 Agent 协作空间：{space}
+- 其他 Agent 的任务和结果在 {space}/<agent>-<n>/task-*.md、result-*.md，需要时可以去读，了解别人做到哪、结论是什么。
+- 留言板是 {space}/board.md。对别人的结论有补充、发现问题、需要别人配合或想留话给总控时，在文件末尾追加一段，格式：
+  ## [{me}] YYYY-MM-DD HH:MM 主题
+  内容（引用别人的结论时写明出处文件）
+  只追加，不改别人写的内容。没有要说的就不用写。
+- 你的最终回答照常直接输出，系统会自动保存到你的记录目录，不需要自己再存一份。
+- 你是被派活的执行方：专注完成这个任务，不要再把任务派给其他 Agent（不要调用 agent-run），除非任务里明确要求。"""
+FOOTER_READONLY = FOOTER.replace(
+    "- 留言板是 {space}/board.md。对别人的结论有补充、发现问题、需要别人配合或想留话给总控时，在文件末尾追加一段，格式：\n"
+    "  ## [{me}] YYYY-MM-DD HH:MM 主题\n"
+    "  内容（引用别人的结论时写明出处文件）\n"
+    "  只追加，不改别人写的内容。没有要说的就不用写。\n",
+    "- 留言板是 {space}/board.md，可以读；这是只读任务，不要写它，意见写在最终回答里。\n")
+assert FOOTER_READONLY != FOOTER
+
+
+def die(msg, code=2):
+    print(f"agent-run: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def build_cmd(agent, task, session=None, model=None, readonly=False, cwd=".", space=None):
+    if agent == "claude":
+        cmd = [CLAUDE_BIN, "-p", task, "--output-format", "json"]
+        if readonly:
+            cmd += ["--permission-mode", "plan"]
+        if session:
+            cmd += ["--resume", session]
+    elif agent == "codex":
+        opts = ["--skip-git-repo-check", "--json"] + (["-m", model] if model else [])
+        opts += ["-c", 'sandbox_mode="read-only"'] if readonly else []
+        if session:
+            return ["codex", "exec", "resume"] + opts + ["--", session, task]
+        # 工作区沙箱下也要能写协作空间里的留言板
+        opts += ["--add-dir", str(space)] if space and not readonly else []
+        return ["codex", "exec", "-C", cwd] + opts + ["--", task]
+    elif agent == "agy":
+        cmd = ["agy", "-p", task, "--output-format", "stream-json", "--dangerously-skip-permissions"]
+        if readonly:
+            cmd += ["--mode", "plan"]
+        if session:
+            cmd += ["--conversation", session]
+    else:  # grok
+        cmd = ["grok", "--cwd", cwd, "-p", task, "--output-format", "json"]
+        if not readonly:
+            cmd += ["--always-approve"]
+        if session:
+            cmd += ["-r", session]
+    if model:
+        cmd += ["-m" if agent == "grok" else "--model", model]
+    return cmd
+
+
+def json_object(raw):
+    try:
+        value = json.loads(raw)
+    except (ValueError, RecursionError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def json_objects(raw):
+    """在 CLI 的日志和诊断文字之间寻找独立的 JSON 对象。"""
+    decoder, end = json.JSONDecoder(), 0
+    for match in re.finditer(r"\{", raw):
+        if match.start() < end:
+            continue
+        try:
+            value, end = decoder.raw_decode(raw, match.start())
+        except (ValueError, RecursionError):
+            continue
+        yield value
+
+
+def agy_result(event):
+    result = event.get("result")
+    if event.get("event") == "result" and isinstance(result, dict) and isinstance(result.get("status"), str):
+        return result
+    return {}
+
+
+def nonempty_string(value):
+    if isinstance(value, str) and value.strip():
+        return value.encode("utf-8", errors="replace").decode("utf-8")
+    return ""
+
+
+def parse_output(agent, raw):
+    """从原始输出里取出 (最终回答, 会话编号, 是否出错, 额外信息)。"""
+    text, session, error, extra = "", None, False, {}
+    if agent in ("claude", "grok"):
+        d, best = {}, 0
+        keys = ("result", "session_id", "is_error") if agent == "claude" else ("text", "sessionId", "stopReason")
+        for obj in json_objects(raw):
+            score = sum(key in obj for key in keys)
+            if score and score >= best:
+                d, best = obj, score
+        if agent == "claude":
+            text, session = d.get("result", ""), d.get("session_id")
+            error = bool(d.get("is_error")) or not d
+        else:
+            text, session = d.get("text", ""), d.get("sessionId")
+            error = not d or d.get("stopReason") not in (None, "end_turn")
+        if type(d.get("total_cost_usd")) in (int, float):
+            extra["cost_usd"] = d["total_cost_usd"]
+    else:
+        completed = False
+        for line in raw.split("\n"):
+            d = json_object(line)
+            if agent == "codex":
+                event = d.get("type")
+                if event == "thread.started":
+                    session = nonempty_string(d.get("thread_id")) or session
+                item = d.get("item")
+                if event == "item.completed" and isinstance(item, dict) and item.get("type") == "agent_message":
+                    text = nonempty_string(item.get("text")) or text
+                if event == "turn.completed":
+                    completed = True
+                if event in ("turn.failed", "error"):
+                    error = True
+                    extra["error"] = str(d)[:500]
+            else:  # agy
+                if d.get("event") == "init":
+                    session = nonempty_string(d.get("conversation_id")) or session
+                r = agy_result(d)
+                if r:
+                    completed = True
+                    session = nonempty_string(r.get("conversation_id")) or session
+                    text = r.get("response", "")
+                    if r.get("status") != "SUCCESS":
+                        error = True
+                        extra["error"] = nonempty_string(r.get("error")) or nonempty_string(r["status"])
+        if not completed:
+            error = True
+            extra.setdefault("error", "缺少 CLI 的结束事件，请查看 raw 日志")
+    text = nonempty_string(text)
+    if not text or error:
+        error = True
+        extra.setdefault("error", "CLI 输出失败或缺少有效回答，请查看 raw 日志")
+    return text, nonempty_string(session) or None, error, extra
+
+
+def stop_agent(proc):
+    """清理整个进程组，包括 CLI 已退出后仍在运行的子进程。"""
+    deadline = time.monotonic() + 1
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        while time.monotonic() < deadline:
+            proc.poll()
+            os.killpg(proc.pid, 0)
+            time.sleep(0.05)
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        # macOS 在进程组刚退出时也可能返回 EPERM。
+        if proc.poll() is None:
+            proc.kill()
+    proc.wait()
+
+
+def run_agent(cmd, cwd, raw_path, timeout, agent):
+    """实时写入原始字节；agy 收到有效的 result 事件后只短暂等待退出。"""
+    deadline = time.monotonic() + timeout
+    result_deadline = None
+    timed_out, exit_code = False, None
+    pending = bytearray()
+    with raw_path.open("wb") as log, selectors.DefaultSelector() as selector:
+        proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                stdin=subprocess.DEVNULL, start_new_session=True)
+        try:
+            fd = proc.stdout.fileno()
+            os.set_blocking(fd, False)
+            selector.register(fd, selectors.EVENT_READ)
+            while True:
+                remaining = (result_deadline or deadline) - time.monotonic()
+                if remaining <= 0:
+                    timed_out = result_deadline is None
+                    exit_code = proc.poll()
+                    break
+                if not selector.select(min(remaining, 1)):
+                    exit_code = proc.poll()
+                    if exit_code is not None:
+                        break
+                    continue
+                try:
+                    chunk = os.read(fd, 65536)
+                except BlockingIOError:
+                    continue
+                if chunk:
+                    log.write(chunk)
+                    log.flush()
+                if agent == "agy" and result_deadline is None:
+                    lines = chunk.split(b"\n") if chunk else [b"", b""]
+                    pending.extend(lines[0])
+                    if len(lines) > 1:
+                        if any(agy_result(json_object(line)) for line in [pending] + lines[1:-1]):
+                            result_deadline = min(deadline, time.monotonic() + 5)
+                        pending = bytearray(lines[-1])
+                if not chunk:
+                    try:
+                        exit_code = proc.wait(timeout=max(0, (result_deadline or deadline) - time.monotonic()))
+                    except subprocess.TimeoutExpired:
+                        timed_out = result_deadline is None
+                    break
+        finally:
+            try:
+                stop_agent(proc)
+            finally:
+                proc.stdout.close()
+    return raw_path.read_text(encoding="utf-8", errors="replace"), timed_out, exit_code
+
+
+def dir_size(p):
+    return space_stats(p)[0]
+
+
+def space_stats(p):
+    size, mtime = 0, p.stat().st_mtime
+    for f in p.rglob("*"):
+        try:
+            info = f.lstat()
+        except FileNotFoundError:
+            continue
+        mtime = max(mtime, info.st_mtime)
+        if stat.S_ISREG(info.st_mode):
+            size += info.st_size
+    return size, mtime
+
+
+def read_json(p):
+    try:
+        return json_object(p.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError):
+        return {}
+
+
+def write_json(p, d):
+    f = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=p.parent,
+                                    prefix=f".{p.name}-", delete=False)
+    tmp = Path(f.name)
+    try:
+        with f:
+            json.dump(d, f, ensure_ascii=False, indent=2)
+        tmp.replace(p)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
+@contextmanager
+def locked(directory):
+    # 锁住已有目录，避免引入额外的锁文件或在删除后锁住不同的文件。
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def project_of(cwd):
+    """取目录所在 git 仓库的名字；不在仓库里归到 _misc。"""
+    try:
+        top = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"], capture_output=True,
+                             text=True, timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        top = ""
+    return slug(Path(top).name) if top else "_misc"
+
+
+def slug(s):
+    return re.sub(r"[^\w一-鿿-]+", "-", s).strip("-")[:40] or "task"
+
+
+def all_projects():
+    if not RUNS.exists():
+        return []
+    return [d for d in sorted(RUNS.iterdir()) if not d.is_symlink() and d.is_dir()]
+
+
+def all_spaces(project=None):
+    out = []
+    for proj in all_projects():
+        if project and proj.name != project:
+            continue
+        out += [d for d in sorted(proj.iterdir()) if not d.is_symlink() and d.is_dir()
+                and (d / "space.json").is_file()]
+    return out
+
+
+def space_runs(space):
+    return [d for d in sorted(space.iterdir()) if not d.is_symlink() and d.is_dir()
+            and (d / "meta.json").is_file()]
+
+
+def resolve_space(name, topic, temp, project):
+    """在 RUNS 锁内、同一个项目下按目录名或主题查找空间，找不到就新建。"""
+    base = RUNS / project
+    base.mkdir(parents=True, exist_ok=True)
+    if name:
+        spaces = list(reversed(all_spaces(project)))
+        for d in spaces:
+            if d.name == name:
+                return d
+        for d in spaces:
+            if read_json(d / "space.json").get("topic") == slug(name):
+                return d
+        space = base / f"{datetime.now():%Y%m%d}-{slug(name)}"
+        space.mkdir(exist_ok=True)
+        if space.is_symlink():
+            die(f"协作空间目录是符号链接：{space}")
+        topic = name
+    else:
+        while True:
+            space = base / f"{datetime.now():%Y%m%d-%H%M%S}-{slug(topic)}"
+            try:
+                space.mkdir()
+                break
+            except FileExistsError:
+                time.sleep(1)
+    try:
+        with (space / "board.md").open("x", encoding="utf-8") as f:
+            f.write(f"# 留言板：{slug(topic)}\n\n各 Agent 只在末尾追加，不改别人写的内容。\n\n")
+    except FileExistsError:
+        pass
+    if not (space / "space.json").exists():
+        write_json(space / "space.json", {"topic": slug(topic), "temp": temp, "keep": False,
+                                        "created": datetime.now().isoformat(timespec="seconds")})
+    return space
+
+
+def new_run_dir(space, agent):
+    n = 1
+    while True:
+        d = space / f"{agent}-{n}"
+        try:
+            d.mkdir()
+            return d
+        except FileExistsError:
+            n += 1
+
+
+def find_run(key):
+    sessions, names = [], []
+    for space in reversed(all_spaces()):
+        for d in space_runs(space):
+            if read_json(d / "meta.json").get("session") == key:
+                sessions.append(d)
+            if d.name == key:
+                names.append(d)
+    matches = sessions or names
+    if len(matches) > 1:
+        die(f"找到多条匹配记录：{key}，请传完整记录目录")
+    if matches:
+        return matches[0]
+    die(f"找不到记录：{key}（传记录目录，或 meta.json 里的会话编号）")
+
+
+def run_is_active(meta):
+    if meta.get("status") != "running":
+        return False
+    pid = meta.get("pid")
+    if type(pid) is not int or pid <= 0:
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except (PermissionError, OverflowError):
+        pass
+    return True
+
+
+def clean_candidates(project=None):
+    now, out = time.time(), []
+    for s in all_spaces(project):
+        space_meta = s / "space.json"
+        if space_meta.is_symlink():
+            continue
+        info = read_json(space_meta)
+        if info.get("keep") is not False or type(info.get("temp")) is not bool:
+            continue
+        records = [read_json(r / "meta.json") for r in space_runs(s)]
+        if any(meta.get("status") not in ("done", "error", "running") or run_is_active(meta) for meta in records):
+            continue
+        try:
+            size, mtime = space_stats(s)
+        except OSError:
+            continue
+        age = (now - mtime) / 86400
+        size_mb = size / 1e6
+        reason = None
+        if info.get("temp") and age > TEMP_MAX_AGE_DAYS:
+            reason = f"临时协作，{age:.0f} 天没动"
+        elif age > ANY_MAX_AGE_DAYS:
+            reason = f"{age:.0f} 天没动"
+        elif size_mb > BIG_SPACE_MB:
+            reason = f"占用 {size_mb:.0f}MB"
+        if reason:
+            out.append((s, size_mb, reason))
+    return out
+
+
+def space_reminder():
+    if not RUNS.is_dir():
+        return
+    with locked(RUNS):
+        cands = clean_candidates()
+        total = sum(dir_size(s) for s in all_spaces()) / 1e6
+    if cands:
+        print(f"提醒：协作记录共 {total:.1f}MB，其中 {len(cands)} 个空间可清理"
+              f"（{sum(c[1] for c in cands):.1f}MB），运行 agent-run --clean 查看。", file=sys.stderr)
+    elif total > TOTAL_WARN_MB:
+        print(f"提醒：协作记录共 {total:.1f}MB，暂时没有到清理条件的，运行 agent-run --list 看看哪些可以手动删。",
+              file=sys.stderr)
+
+
+def cmd_list(project=None):
+    spaces = all_spaces(project)
+    if not spaces:
+        print("还没有协作记录。")
+        return
+    total, current = 0, None
+    for s in spaces:
+        if s.parent.name != current:
+            current = s.parent.name
+            print(f"[{current}]")
+        info, size = read_json(s / "space.json"), dir_size(s)
+        total += size
+        runs = ", ".join(f"{r.name}:{read_json(r / 'meta.json').get('status', '?')}" for r in space_runs(s))
+        flag = "临时" if info.get("temp") else ("保留" if info.get("keep") else "    ")
+        print(f"  {flag} {size / 1e6:7.2f}MB  {s.name}  [{runs}]")
+    print(f"共 {len(spaces)} 个空间，{total / 1e6:.1f}MB，位置 {RUNS}")
+
+
+def cmd_clean(yes, project=None):
+    cands = clean_candidates(project)
+    if not cands:
+        print("没有需要清理的协作空间。")
+        return
+    for s, mb, why in cands:
+        print(f"{mb:7.2f}MB  {why}  {s.parent.name}/{s.name}")
+    print(f"共 {len(cands)} 个，{sum(c[1] for c in cands):.1f}MB。")
+    if yes:
+        deleted = 0
+        for s, _, _ in cands:
+            if read_json(s / "space.json").get("keep") is False:
+                shutil.rmtree(s)
+                deleted += 1
+        print(f"已删除 {deleted} 个。")
+    else:
+        print("确认要删就加 --yes 再跑一次；想长期留下的，把该空间 space.json 里的 keep 改成 true。")
+
+
+def start_round(run_dir, meta, round_no):
+    meta.update(status="running", rounds=round_no, pid=os.getpid())
+    write_json(run_dir / "meta.json", meta)
+
+
+def execute(run_dir, meta, task, round_no, session=None):
+    agent, cwd, space = meta["agent"], meta["cwd"], run_dir.parent
+    full_task = (READONLY_PREFIX + task) if meta.get("readonly") else task
+    if not meta.get("no_footer"):
+        full_task += (FOOTER_READONLY if meta.get("readonly") else FOOTER).format(space=space, me=run_dir.name)
+    cmd = build_cmd(agent, full_task, session=session, model=meta.get("model"),
+                    readonly=meta.get("readonly"), cwd=cwd, space=space)
+    t0, started = time.time(), time.monotonic()
+    timeout = meta.get("timeout", 3600)
+    raw_path = run_dir / f"raw-{round_no}.log"
+    text, sid, error, extra = "", None, True, {}
+    startup_error = None
+    meta.pop("error", None)
+    try:
+        (run_dir / f"task-{round_no}.md").write_text(task, encoding="utf-8")
+        raw, timed_out, exit_code = run_agent(cmd, cwd, raw_path, timeout, agent)
+        text, sid, error, extra = parse_output(agent, raw)
+        if timed_out:
+            error, extra["error"] = True, f"超时（{timeout} 秒）"
+        elif exit_code:
+            error = True
+            extra["error"] = f"CLI 退出码 {exit_code}，" + extra.get("error", "请查看 raw 日志")
+        (run_dir / f"result-{round_no}.md").write_text(text or "（没有拿到回答，看 raw 日志）",
+                                                       encoding="utf-8")
+    except FileNotFoundError as exc:
+        if not Path(cwd).is_dir():
+            startup_error = f"工作目录不存在：{cwd}"
+        elif exc.filename == cmd[0]:
+            startup_error = f"找不到命令 {cmd[0]}，确认 {agent} 已安装"
+        error, extra["error"] = True, startup_error or str(exc)
+    except (OSError, UnicodeError) as exc:
+        error, extra["error"] = True, str(exc)
+    except (KeyboardInterrupt, SystemExit):
+        try:
+            _, saved_sid, _, _ = parse_output(agent, raw_path.read_text(encoding="utf-8", errors="replace"))
+            sid = saved_sid or sid
+        except OSError:
+            pass
+        error, extra["error"] = True, "已中断"
+        raise
+    finally:
+        meta.update(status="error" if error else "done", session=sid or meta.get("session"),
+                    duration_sec=round(time.monotonic() - started, 1), **extra)
+        meta.pop("pid", None)
+        write_json(run_dir / "meta.json", meta)
+    if startup_error:
+        die(startup_error)
+    print(f"记录: {run_dir}")
+    print(f"agent: {agent}  状态: {meta['status']}  会话: {meta.get('session')}  耗时: {meta['duration_sec']}s")
+    if meta.get("error"):
+        print(f"错误: {meta['error']}")
+    board = space / "board.md"
+    try:
+        if board.stat().st_mtime > t0:
+            print(f"留言板有新留言: {board}")
+    except FileNotFoundError:
+        pass
+    summary = text if len(text) <= SUMMARY_CHARS else \
+        text[:SUMMARY_CHARS] + f"\n……（共 {len(text)} 字，完整内容见 result-{round_no}.md）"
+    print("---\n" + summary)
+    space_reminder()
+    return 1 if error else 0
+
+
+def positive_timeout(value):
+    try:
+        return type(value) is int and value > 0 and float(value) > 0
+    except OverflowError:
+        return False
+
+
+def resume_run(key, task, opts):
+    if not task.strip():
+        die("追加的话是空的")
+    path = Path(key).expanduser().resolve()
+    explicit = (path / "meta.json").is_file()
+    root = path.parents[2] if explicit and RUNS not in path.parents else RUNS
+    if not root.is_dir():
+        die(f"找不到记录：{key}")
+    with locked(root):
+        run_dir = path if explicit else find_run(key)
+        meta = read_json(run_dir / "meta.json")
+        if not meta:
+            die(f"无法读取记录：{run_dir / 'meta.json'}")
+        if run_is_active(meta):
+            die("这条记录还在运行，等它结束再追问")
+        sid = nonempty_string(meta.get("session"))
+        if not sid:
+            die("这条记录没有会话编号，无法接着追问")
+        rounds, cwd = meta.get("rounds", 1), meta.get("cwd")
+        if (meta.get("agent") not in AGENTS or type(rounds) is not int or rounds < 1
+                or not nonempty_string(cwd) or not positive_timeout(opts.get("timeout", meta.get("timeout", 3600)))
+                or (meta.get("model") is not None and not isinstance(meta["model"], str))):
+            die(f"记录元数据有误：{run_dir / 'meta.json'}")
+        if not Path(cwd).is_dir():
+            die(f"原工作目录不存在：{cwd}")
+        if opts.get("temp") and read_json(run_dir.parent / "space.json").get("temp") is not True:
+            die("--temp 用于新建空间，不能把已有空间改为临时")
+        if opts.get("write") and opts.get("readonly"):
+            die("--write 和 --readonly 不能同时用")
+        for key in ("timeout", "model", "readonly", "no-footer"):
+            if key in opts:
+                meta[key.replace("-", "_")] = opts[key]
+        if opts.get("write"):
+            meta["readonly"] = False
+        for p in run_dir.iterdir():
+            artifact = re.fullmatch(r"(?:task|result)-(\d+)\.md|raw-(\d+)\.log", p.name)
+            if artifact:
+                rounds = max(rounds, int(artifact.group(1) or artifact.group(2)))
+        round_no = rounds + 1
+        start_round(run_dir, meta, round_no)
+    return execute(run_dir, meta, task, round_no, session=sid)
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    if argv[0] == "--check":
+        for name, binary in BINS.items():
+            path = shutil.which(binary) or (binary if os.access(binary, os.X_OK) else None)
+            print(f"{name:6} {'已安装  ' + path if path else '未安装'}")
+        return 0
+    if argv[0] == "--list":
+        if len(argv) > 2 or (len(argv) == 2 and argv[1].startswith("-")):
+            die("用法：agent-run --list [项目]")
+        project = argv[1] if len(argv) == 2 else None
+        if RUNS.is_dir():
+            with locked(RUNS):
+                cmd_list(project)
+        else:
+            cmd_list(project)
+        return 0
+    if argv[0] == "--clean":
+        rest = argv[1:]
+        yes = rest[-1:] == ["--yes"]
+        if yes:
+            rest = rest[:-1]
+        if len(rest) > 1 or (rest and rest[0].startswith("-")):
+            die("用法：agent-run --clean [项目] [--yes]")
+        project = rest[0] if rest else None
+        if RUNS.is_dir():
+            with locked(RUNS):
+                cmd_clean(yes, project)
+        else:
+            cmd_clean(False, project)
+        return 0
+
+    opts = {}
+    pos, i = [], 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--":
+            pos.extend(argv[i + 1:])
+            break
+        if a in ("--topic", "--model", "--timeout", "--space", "--project", "-f"):
+            if i + 1 >= len(argv) or argv[i + 1].startswith("--") or argv[i + 1] == "-f":
+                die(f"{a} 后面缺参数")
+            key = "file" if a == "-f" else a[2:]
+            try:
+                opts[key] = int(argv[i + 1]) if a == "--timeout" else argv[i + 1]
+            except ValueError:
+                die("--timeout 要填正整数秒数")
+            if a == "--timeout" and not positive_timeout(opts[key]):
+                die("--timeout 要填正整数秒数")
+            i += 2
+        elif a in ("--temp", "--readonly", "--no-footer", "--write"):
+            opts[a[2:]] = True
+            i += 1
+        elif not a.startswith("-") or a == "-" or (a == "--resume" and not pos) or len(pos) == 2 \
+                or any(c.isspace() for c in a):  # 第三个位置参数是任务，允许以「-」开头
+            pos.append(a)
+            i += 1
+        else:
+            die(f"不认识的选项：{a}（--help 看全部选项）")
+
+    if pos and pos[0] == "--resume":
+        if len(pos) != 3 or any(key in opts for key in ("file", "space", "topic", "project")):
+            die("用法：agent-run --resume <记录目录或会话编号> \"追加的话\"")
+        return resume_run(pos[1], pos[2], opts)
+
+    if opts.get("write"):
+        die("--write 只用于 --resume；新任务不加 --readonly 就是可写的")
+    if len(pos) != (2 if "file" in opts else 3):
+        die("用法：agent-run <claude|codex|agy|grok> <目录> \"任务\"（或 -f 任务文件），--help 看全部选项")
+    agent, cwd = pos[0], str(Path(pos[1]).expanduser().resolve())
+    if agent not in AGENTS:
+        die(f"不认识的 agent：{agent}（可选 {', '.join(AGENTS)}）")
+    if not Path(cwd).is_dir():
+        die(f"目录不存在：{cwd}")
+    task = Path(opts["file"]).expanduser().read_text(encoding="utf-8") if "file" in opts else pos[2]
+    if not task.strip():
+        die("任务是空的")
+    name = opts.get("space")
+    path = Path(name).expanduser().resolve() if name else None
+    explicit = path is not None and (path / "space.json").is_file()
+    root = path.parents[1] if explicit and RUNS not in path.parents else RUNS
+    if not explicit:
+        root.mkdir(parents=True, exist_ok=True)
+    meta = {"agent": agent, "cwd": cwd, "readonly": opts.get("readonly", False),
+            "no_footer": opts.get("no-footer", False), "model": opts.get("model"),
+            "timeout": opts.get("timeout", 3600),
+            "started": datetime.now().isoformat(timespec="seconds")}
+    with locked(root):
+        if explicit and not (path / "space.json").is_file():
+            die(f"协作空间已不存在：{path}")
+        project = slug(opts["project"]) if opts.get("project") else project_of(cwd)
+        space = path if explicit else resolve_space(name, opts.get("topic") or task.strip().splitlines()[0][:20],
+                                                    opts.get("temp", False), project)
+        run_dir = new_run_dir(space, agent)
+        start_round(run_dir, meta, 1)
+    return execute(run_dir, meta, task, 1)
+
+
+def on_sigterm(signum, frame):
+    raise SystemExit(128 + signum)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, on_sigterm)
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        die("已中断", 130)
+    except (OSError, UnicodeError, ValueError) as exc:
+        die(str(exc))
